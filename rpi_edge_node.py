@@ -1,92 +1,80 @@
-import os
-import socket
-import serial
-import time
 import json
-from dotenv import load_dotenv
+import socket
+import time
 
-TCP_IP = "0.0.0.0"
-TCP_PORT = 6000
-VPS_IP = os.getenv("VPS_IP")
-VPS_PORT = int(os.getenv("VPS_PORT"))
-NB_IOT_APN = os.getenv("NB_IOT_APN")
+from authorization import authorize
 
-print("--- SYSTEM START: INITIALIZING TCP SERVER & SERIAL PORT ---")
+HOST = "0.0.0.0"
+PORT = 6000
+MAX_MESSAGE_BYTES = 2048
+READ_TIMEOUT = 5
 
-ser = serial.Serial('/dev/ttyAMA0', 115200, timeout=5)
 
-def send_at(command, delay=2.0):
-    ser.write((command + '\r\n').encode())
-    time.sleep(delay)
-    response = ""
-    while ser.inWaiting():
-        response += ser.read(ser.inWaiting()).decode('utf-8', errors='ignore')
-    print(f"Command: {command}\nResponse:\n{response.strip()}")
-    print("-" * 40)
-    return response
+def read_request(client):
+    data = bytearray()
+    deadline = time.monotonic() + READ_TIMEOUT
+    while b"\n" not in data:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Incomplete TCP request")
+        client.settimeout(remaining)
+        chunk = client.recv(1024)
+        if not chunk:
+            raise ValueError("Connection closed before newline")
+        data.extend(chunk)
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise ValueError("Request too large")
+    line, _, extra = data.partition(b"\n")
+    if extra.strip():
+        raise ValueError("Only one request per connection is supported")
+    request = json.loads(line.decode("utf-8"))
+    if not isinstance(request, dict):
+        raise ValueError("Expected a JSON object")
+    code = request.get("code")
+    direction = request.get("direction")
+    if request.get("gate") != "TUNNEL_1":
+        raise ValueError("Unknown gate")
+    if not isinstance(code, str) or not code.strip() or len(code.encode("utf-8")) > 255:
+        raise ValueError("Invalid QR code")
+    if direction not in ("IN", "OUT"):
+        raise ValueError("Invalid direction")
+    return code, direction
 
-server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server_socket.bind((TCP_IP, TCP_PORT))
-server_socket.listen(5)
 
-print(f"Gateway listening on TCP port {TCP_PORT}...")
-print("Waiting for ESP32 packets...")
+def handle_client(client):
+    status = "ERROR"
+    try:
+        code, direction = read_request(client)
+        status = authorize(code, direction)
+        if status not in ("GRANTED", "DENIED", "ERROR"):
+            status = "ERROR"
+    except Exception as exc:
+        print(f"Request failed: {exc}", flush=True)
+    try:
+        client.settimeout(5)
+        response = json.dumps({"status": status}, separators=(",", ":")) + "\n"
+        client.sendall(response.encode("utf-8"))
+        print(f"TCP authorization result: {status}", flush=True)
+    except OSError as exc:
+        print(f"Could not return result to ESP32: {exc}", flush=True)
 
-try:
-    while True:
-        client_socket, addr = server_socket.accept()
-        data = client_socket.recv(1024)
-        
-        if data:
-            local_message = data.decode('utf-8').strip()
-            print(f"\n[ESP32] Received message: {local_message}")
-            
-            payload_text = "TEST-123-ABC"
-            try:
-                parsed_json = json.loads(local_message)
-                if "code" in parsed_json:
-                    payload_text = parsed_json["code"]
-            except:
-                pass
-            
-            text_to_send = payload_text.strip() + "\r\n"
-            length = len(text_to_send)
-            
-            print(f"--- STARTING TRANSMISSION FOR PAYLOAD: {payload_text.strip()} ---")
-            
-            ser.write(b'\r\n')
-            time.sleep(0.5)
 
-            send_at('ATE1', delay=0.5)
-            send_at('AT', delay=0.5)
-            send_at(f'AT+CGDCONT=1,"IP","{NB_IOT_APN}"', delay=1.0)
-            send_at('AT+CNACT=0,1', delay=3.0)
+def main():
+    # Process one request at a time: the modem is a shared serial resource.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((HOST, PORT))
+        server.listen(1)
+        print(f"Edge node listening on TCP port {PORT}", flush=True)
+        while True:
+            client, addr = server.accept()
+            with client:
+                print(f"ESP32 connection: {addr}", flush=True)
+                handle_client(client)
 
-            open_res = send_at(f'AT+CAOPEN=0,0,"UDP","{VPS_IP}",{VPS_PORT}', delay=3.0)
 
-            print("Activating data sending...")
-            ser.write(f'AT+CASEND=0,{length}\r\n'.encode())
-            time.sleep(1.0)
-
-            if ser.inWaiting():
-                print(ser.read(ser.inWaiting()).decode('utf-8', errors='ignore').strip())
-
-            print("Sending payload...")
-            full_packet = text_to_send.encode('utf-8') + b'\x1a'
-            ser.write(full_packet)
-            time.sleep(4.0)
-
-            if ser.inWaiting():
-                print(ser.read(ser.inWaiting()).decode('utf-8', errors='ignore').strip())
-                print("-" * 40)
-
-            send_at('AT+CACLOSE=0', delay=1.0)
-            print("--- TRANSMISSION END ---")
-            
-        client_socket.close()
-
-except KeyboardInterrupt:
-    print("\nGateway stopped.")
-    server_socket.close()
-    ser.close()
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Edge node stopped.")
